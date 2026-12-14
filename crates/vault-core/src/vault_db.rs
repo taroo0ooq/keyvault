@@ -475,12 +475,25 @@ impl Vault {
     }
 
     /// Update an existing item (re-encrypts all fields).
+    ///
+    /// The replacement is one transaction. Encrypting first means a crypto
+    /// failure never touches the row. A failed insert or a crash rolls the
+    /// delete back, so the previous ciphertext stays.
     pub fn update_item(&self, item: &VaultItem) -> VaultResult<()> {
-        // Hard-delete + insert keeps encryption path consistent.
-        self.hard_delete_item(&item.id)?;
+        let key = self.key()?;
         let mut updated = item.clone();
         updated.updated_at = Utc::now();
-        self.add_item(&updated)
+        let row = prepare_item_row(key, &updated)?;
+        with_immediate_transaction(&self.conn, || {
+            let n = self.conn.execute(
+                "DELETE FROM vault_items WHERE id = ?1",
+                params![row.id],
+            )?;
+            if n == 0 {
+                return Err(VaultError::ItemNotFound(row.id.clone()));
+            }
+            insert_prepared_row(&self.conn, &row)
+        })
     }
 
     /// Soft-delete: move item to trash (recoverable until purged).
@@ -598,19 +611,23 @@ impl Vault {
         let payload: BackupPayload = serde_json::from_slice(&plain)
             .map_err(|_| VaultError::AuthenticationFailed)?;
 
-        let mut written = 0usize;
-        for item in payload.items {
-            let exists = self.get_item(&item.id).is_ok();
-            if exists {
-                if merge {
-                    continue;
+        // Overwrite deletes the current row before inserting the backup copy.
+        // One transaction keeps a failed import from dropping that login.
+        with_immediate_transaction(&self.conn, || {
+            let mut written = 0usize;
+            for item in &payload.items {
+                let exists = self.get_item(&item.id).is_ok();
+                if exists {
+                    if merge {
+                        continue;
+                    }
+                    self.hard_delete_item(&item.id)?;
                 }
-                self.hard_delete_item(&item.id)?;
+                self.add_item(item)?;
+                written += 1;
             }
-            self.add_item(&item)?;
-            written += 1;
-        }
-        Ok(written)
+            Ok(written)
+        })
     }
 
     /// Change the master password: re-encrypts all items under a new MK.
@@ -888,6 +905,50 @@ struct PreparedItemRow {
     last_used_at: Option<String>,
     totp_enc: Option<Vec<u8>>,
     deleted_at: Option<String>,
+}
+
+fn with_immediate_transaction<T>(
+    conn: &Connection,
+    body: impl FnOnce() -> VaultResult<T>,
+) -> VaultResult<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match body() {
+        Ok(value) => match conn.execute_batch("COMMIT") {
+            Ok(()) => Ok(value),
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err.into())
+            }
+        },
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+fn insert_prepared_row(conn: &Connection, row: &PreparedItemRow) -> VaultResult<()> {
+    conn.execute(
+        r#"INSERT INTO vault_items
+           (id, title_enc, username_enc, password_enc, url_enc, notes_enc, tags_enc,
+            created_at, updated_at, last_used_at, totp_enc, deleted_at)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"#,
+        params![
+            row.id,
+            row.title_enc,
+            row.username_enc,
+            row.password_enc,
+            row.url_enc,
+            row.notes_enc,
+            row.tags_enc,
+            row.created_at,
+            row.updated_at,
+            row.last_used_at,
+            row.totp_enc,
+            row.deleted_at,
+        ],
+    )?;
+    Ok(())
 }
 
 fn prepare_item_row(key: &MasterKey, item: &VaultItem) -> VaultResult<PreparedItemRow> {
@@ -1302,6 +1363,24 @@ mod tests {
         updated.password = "new-pass".into();
         vault.update_item(&updated).unwrap();
         assert_eq!(vault.get_item(&item.id).unwrap().password, "new-pass");
+
+        // A failed rewrite must not delete the saved login. The trigger aborts
+        // the INSERT after DELETE; the transaction has to put the old row back.
+        vault
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER vault_items_fail_insert BEFORE INSERT ON vault_items
+                 BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+            )
+            .unwrap();
+        let mut failed = vault.get_item(&item.id).unwrap();
+        failed.password = "should-not-stick".into();
+        assert!(vault.update_item(&failed).is_err());
+        assert_eq!(vault.get_item(&item.id).unwrap().password, "new-pass");
+        vault
+            .conn
+            .execute_batch("DROP TRIGGER vault_items_fail_insert")
+            .unwrap();
 
         vault.delete_item(&item.id).unwrap();
         // Soft-delete: item remains gettable, gone from active list.
