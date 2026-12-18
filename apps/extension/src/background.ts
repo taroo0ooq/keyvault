@@ -16,6 +16,15 @@ import {
 
 const POLL_ALARM = "kv-daemon-poll";
 
+function tabHostname(tabUrl: string | undefined): string {
+  if (!tabUrl) return "";
+  try {
+    return new URL(tabUrl).hostname;
+  } catch {
+    return "";
+  }
+}
+
 let lastStatus: DaemonStatus | null = null;
 let cacheItems: VaultListItem[] = [];
 let cacheAt = 0;
@@ -66,7 +75,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message?.type === "MATCH_FOR_HOST") {
-        const host = String(message.hostname || "");
+        const host = tabHostname(sender.tab?.url);
         if (!lastStatus?.unlocked || Date.now() - cacheAt > 30_000) {
           await refreshStatus();
         }
@@ -90,6 +99,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         if (!lastStatus?.unlocked) {
           sendResponse({ ok: false, error: "vault locked" });
+          return;
+        }
+        const tabHost = tabHostname(sender.tab?.url);
+        const cached = cacheItems.find((item) => item.id === id);
+        if (!tabHost || !cached || matchItemsForHost([cached], tabHost).length === 0) {
+          sendResponse({ ok: false, error: "item does not match this site" });
           return;
         }
         // Prefer tab URL origin when available (content script autofill).
