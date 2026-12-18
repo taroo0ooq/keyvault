@@ -326,26 +326,4 @@ export async function generatePassword(
   return body.password as string;
 }
 
-/** Match credentials by page hostname against item url/title. */
-export function matchItemsForHost(
-  items: VaultListItem[],
-  hostname: string,
-): VaultListItem[] {
-  const host = hostname.toLowerCase().replace(/^www\./, "");
-  return items.filter((item) => {
-    const url = (item.url || "").toLowerCase();
-    const title = (item.title || "").toLowerCase();
-    try {
-      if (url) {
-        const u = new URL(url.startsWith("http") ? url : `https://${url}`);
-        const h = u.hostname.toLowerCase().replace(/^www\./, "");
-        if (h === host || host.endsWith(`.${h}`) || h.endsWith(`.${host}`)) {
-          return true;
-        }
-      }
-    } catch {
-      /* ignore bad urls */
-    }
-    return title.includes(host) || host.includes(title.replace(/\s+/g, ""));
-  });
-}
+export { matchItemsForHost } from "./match-host.mjs";
