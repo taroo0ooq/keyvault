@@ -3,6 +3,7 @@
 //! Binds **only** to `127.0.0.1` (never 0.0.0.0). Used by browser extensions,
 //! mobile tunnel clients, and the DAST baseline scan against `/health`.
 
+use std::cell::RefCell;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -96,17 +97,126 @@ fn auth_required(state: &AppState) -> bool {
 }
 
 fn extract_bearer(request: &Request) -> Option<String> {
+    request_header(request, "Authorization").and_then(|v| {
+        let prefix = "Bearer ";
+        if v.len() > prefix.len() && v[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            Some(v[prefix.len()..].trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn request_header(request: &Request, header_name: &str) -> Option<String> {
     for h in request.headers() {
         let name = h.field.as_str().to_string();
-        if name.eq_ignore_ascii_case("Authorization") {
-            let v = h.value.as_str().trim();
-            let prefix = "Bearer ";
-            if v.len() > prefix.len() && v[..prefix.len()].eq_ignore_ascii_case(prefix) {
-                return Some(v[prefix.len()..].trim().to_string());
-            }
+        if name.eq_ignore_ascii_case(header_name) {
+            return Some(h.value.as_str().trim().to_string());
         }
     }
     None
+}
+
+thread_local! {
+    /// Origin reflected on the current response. Set only for extension callers.
+    static REQUEST_CORS_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn split_host_port(host: &str) -> (String, Option<u16>) {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((addr, port)) = rest.split_once("]:") {
+            return (format!("[{addr}]"), port.parse().ok());
+        }
+        if let Some(addr) = rest.strip_suffix(']') {
+            return (format!("[{addr}]"), None);
+        }
+    }
+    if let Some((name, port)) = host.rsplit_once(':') {
+        if !name.contains(':') {
+            return (name.to_string(), port.parse().ok());
+        }
+    }
+    (host, None)
+}
+
+fn is_loopback_hostname(name: &str) -> bool {
+    matches!(name, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn tunnel_host_from_public_url(public_url: &str) -> Option<String> {
+    let trimmed = public_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .split("://")
+        .nth(1)
+        .unwrap_or(trimmed);
+    let host = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Loopback bind is not a browser trust boundary. Reject DNS-rebinding Host
+/// values, and allow the active tunnel hostname so paired phones still work.
+fn host_allowed(host_header: &str, bind_port: u16, tunnel_host: Option<&str>) -> bool {
+    if host_header.trim().is_empty() {
+        return false;
+    }
+    let (name, port) = split_host_port(host_header);
+    if is_loopback_hostname(&name) {
+        return match port {
+            Some(p) => p == bind_port,
+            None => true,
+        };
+    }
+    let Some(tunnel) = tunnel_host else {
+        return false;
+    };
+    let (tunnel_name, tunnel_port) = split_host_port(tunnel);
+    if name != tunnel_name {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => p == 443 || p == bind_port || tunnel_port == Some(p),
+    }
+}
+
+fn browser_origin_allowed(origin: &str) -> bool {
+    let origin = origin.trim();
+    origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("safari-web-extension://")
+}
+
+/// Native clients send no Origin. A website Origin must not reach vault routes.
+fn request_source_allowed(
+    host_header: &str,
+    origin: Option<&str>,
+    bind_port: u16,
+    tunnel_host: Option<&str>,
+) -> bool {
+    if !host_allowed(host_header, bind_port, tunnel_host) {
+        return false;
+    }
+    match origin {
+        None | Some("") => true,
+        Some(value) => browser_origin_allowed(value),
+    }
+}
+
+fn tunnel_request_host(state: &AppState) -> Option<String> {
+    state
+        .tunnel
+        .status()
+        .public_url
+        .as_deref()
+        .and_then(tunnel_host_from_public_url)
 }
 
 /// Returns Ok(identity) or Err(response).
@@ -190,8 +300,32 @@ fn main() {
         let method = request.method().clone();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
+        let host = request_header(&request, "Host").unwrap_or_default();
+        let origin = request_header(&request, "Origin");
+        let tunnel_host = tunnel_request_host(&state);
 
-        // CORS preflight (loopback only — origin still restricted by bind address).
+        // Bind address stops remote sockets. It does not stop a browser: any
+        // page can call 127.0.0.1, and DNS rebinding can make that same-origin.
+        if !request_source_allowed(
+            &host,
+            origin.as_deref(),
+            addr.port(),
+            tunnel_host.as_deref(),
+        ) {
+            REQUEST_CORS_ORIGIN.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            let _ = request.respond(json_response(
+                StatusCode(403),
+                r#"{"error":"forbidden host or origin"}"#.into(),
+            ));
+            continue;
+        }
+        REQUEST_CORS_ORIGIN.with(|slot| {
+            *slot.borrow_mut() = origin.filter(|value| browser_origin_allowed(value));
+        });
+
+        // CORS preflight for the extension. Website origins never reach here.
         if method == Method::Options {
             let _ = request.respond(cors_preflight());
             continue;
@@ -1716,10 +1850,16 @@ fn add_security_headers(response: &mut Response<std::io::Cursor<Vec<u8>>>) {
 }
 
 fn add_cors(response: &mut Response<std::io::Cursor<Vec<u8>>>) {
-    // Daemon is loopback-only. ACAO * enables MV3 extension + local tools without
-    // credentials; bind address is the trust boundary (see COMPLIANCE C-05).
-    if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
-        response.add_header(h);
+    // Reflect only an extension origin. ACAO * let any page that reached
+    // loopback read unlocked vault responses, including CSV export.
+    let allowed_origin = REQUEST_CORS_ORIGIN.with(|slot| slot.borrow().clone());
+    if let Some(origin) = allowed_origin {
+        if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
+            response.add_header(h);
+        }
+        if let Ok(h) = Header::from_bytes(&b"Vary"[..], &b"Origin"[..]) {
+            response.add_header(h);
+        }
     }
     if let Ok(h) = Header::from_bytes(
         &b"Access-Control-Allow-Methods"[..],
@@ -1732,5 +1872,65 @@ fn add_cors(response: &mut Response<std::io::Cursor<Vec<u8>>>) {
         &b"Content-Type, Authorization"[..],
     ) {
         response.add_header(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_hosts_are_accepted_on_the_bind_port() {
+        assert!(host_allowed("127.0.0.1:8080", 8080, None));
+        assert!(host_allowed("localhost:8080", 8080, None));
+        assert!(host_allowed("[::1]:8080", 8080, None));
+        assert!(host_allowed("127.0.0.1", 8080, None));
+    }
+
+    #[test]
+    fn rebinding_and_foreign_hosts_are_rejected() {
+        assert!(!host_allowed("evil.example:8080", 8080, None));
+        assert!(!host_allowed("127.0.0.1:9", 8080, None));
+        assert!(!host_allowed("", 8080, None));
+        assert!(!host_allowed("trycloudflare.com", 8080, None));
+    }
+
+    #[test]
+    fn active_tunnel_host_is_accepted() {
+        let tunnel = tunnel_host_from_public_url("https://vault-abc.trycloudflare.com");
+        assert_eq!(tunnel.as_deref(), Some("vault-abc.trycloudflare.com"));
+        assert!(host_allowed(
+            "vault-abc.trycloudflare.com",
+            8080,
+            tunnel.as_deref()
+        ));
+        assert!(!host_allowed(
+            "other.trycloudflare.com",
+            8080,
+            tunnel.as_deref()
+        ));
+    }
+
+    #[test]
+    fn website_origins_cannot_call_the_daemon() {
+        assert!(request_source_allowed("127.0.0.1:8080", None, 8080, None));
+        assert!(request_source_allowed(
+            "127.0.0.1:8080",
+            Some("chrome-extension://abcdefghijklmnop"),
+            8080,
+            None
+        ));
+        assert!(!request_source_allowed(
+            "127.0.0.1:8080",
+            Some("https://evil.example"),
+            8080,
+            None
+        ));
+        assert!(!request_source_allowed(
+            "evil.example:8080",
+            None,
+            8080,
+            None
+        ));
     }
 }
