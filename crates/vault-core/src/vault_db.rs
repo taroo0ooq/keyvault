@@ -247,10 +247,11 @@ impl Vault {
         self.master_key = None;
     }
 
-    /// Wrap the in-memory master key with the OS secure store (DPAPI / software-dev).
+    /// Wrap the in-memory master key with the OS secure store (DPAPI).
     ///
     /// Used for biometric / OS-login quick unlock without re-entering the master
     /// password. The returned blob must be stored outside the vault DB (sidecar).
+    /// Non-Windows production builds refuse the software stand-in wrap.
     pub fn wrap_master_key_for_enclave(&self) -> VaultResult<WrappedKeyBlob> {
         let key = self.key()?;
         protect_key(key.as_bytes())
@@ -296,9 +297,14 @@ impl Vault {
 
     /// Persist wrapped MK next to the vault file.
     pub fn save_enclave_blob(vault_path: impl AsRef<Path>, blob: &WrappedKeyBlob) -> VaultResult<()> {
+        if blob.platform == "software-dev" && !crate::secure_key::software_quick_unlock_allowed() {
+            return Err(crate::error::VaultError::SecureStore(
+                "software quick-unlock is disabled; unlock with the master password".into(),
+            ));
+        }
         let path = Self::enclave_sidecar_path(vault_path);
         let json = serde_json::to_vec_pretty(blob)?;
-        std::fs::write(path, json)?;
+        write_owner_only(&path, &json)?;
         Ok(())
     }
 
@@ -1227,6 +1233,16 @@ fn get_meta(conn: &Connection, key: &str) -> VaultResult<Option<String>> {
     Ok(v)
 }
 
+fn write_owner_only(path: &Path, bytes: &[u8]) -> VaultResult<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,5 +1544,23 @@ Empty,,user,\n\
         v.unlock_with_enclave_blob(&blob).unwrap();
         assert!(v.is_unlocked());
         assert_eq!(v.list_items().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enclave_sidecar_is_owner_readable_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enclave-mode.vault");
+        let v = Vault::create(&path, "master-enclave-pass").unwrap();
+        let blob = v.wrap_master_key_for_enclave().unwrap();
+        Vault::save_enclave_blob(&path, &blob).unwrap();
+        let mode = std::fs::metadata(Vault::enclave_sidecar_path(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

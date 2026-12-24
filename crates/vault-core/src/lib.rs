@@ -46,8 +46,8 @@ pub use password::{
     MIN_PASSWORD_LEN,
 };
 pub use secure_key::{
-    protect_account_key, protect_key, unprotect_account_key, unprotect_key, AccountKey,
-    BiometricUnlock, OsEnclaveStore, WrappedKeyBlob,
+    protect_account_key, protect_key, software_quick_unlock_allowed, unprotect_account_key,
+    unprotect_key, AccountKey, BiometricUnlock, OsEnclaveStore, WrappedKeyBlob,
 };
 pub use totp::{
     extract_secret_from_otpauth, generate_totp, generate_totp_custom, normalize_totp_secret,

@@ -56,6 +56,21 @@ impl std::fmt::Debug for AccountKey {
     }
 }
 
+/// Software wrap is a unit-test stand-in, not an OS enclave.
+///
+/// The wrap key is SHA-256 of a public salt and `HOME`/`USERPROFILE`, so anyone
+/// who can read `{vault}.enclave.json` can recover the master key. Production
+/// builds refuse to create or honor those blobs until Keychain/KeyStore lands.
+pub fn software_quick_unlock_allowed() -> bool {
+    cfg!(test)
+}
+
+fn refuse_software_wrap() -> VaultError {
+    VaultError::SecureStore(
+        "software quick-unlock is disabled; unlock with the master password".into(),
+    )
+}
+
 /// Protect key material using the best available OS mechanism.
 pub fn protect_key(plaintext: &[u8]) -> VaultResult<WrappedKeyBlob> {
     #[cfg(windows)]
@@ -64,7 +79,9 @@ pub fn protect_key(plaintext: &[u8]) -> VaultResult<WrappedKeyBlob> {
     }
     #[cfg(not(windows))]
     {
-        // Portable software wrap for non-Windows CI/dev until Keychain/KeyStore FFI lands.
+        if !software_quick_unlock_allowed() {
+            return Err(refuse_software_wrap());
+        }
         software_protect(plaintext)
     }
 }
@@ -78,6 +95,9 @@ pub fn unprotect_key(blob: &WrappedKeyBlob) -> VaultResult<Vec<u8>> {
         }
     }
     if blob.platform == "software-dev" {
+        if !software_quick_unlock_allowed() {
+            return Err(refuse_software_wrap());
+        }
         return software_unprotect(&blob.ciphertext);
     }
     Err(VaultError::SecureStore(format!(
@@ -229,8 +249,8 @@ fn software_unprotect(ciphertext: &[u8]) -> VaultResult<Vec<u8>> {
 
 fn software_dev_key() -> VaultResult<crate::kdf::MasterKey> {
     use sha2::{Digest, Sha256};
-    // Not a secret for multi-user security — only isolates casual disk scrapes
-    // in CI. Real deployments use OS enclaves.
+    // Not a secret: anyone who knows HOME can rebuild this key. Callers must
+    // refuse software-dev blobs outside unit tests.
     let mut hasher = Sha256::new();
     hasher.update(b"keyvault-software-dev-v1");
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -287,6 +307,11 @@ impl BiometricUnlock for OsEnclaveStore {
         let blob = protect_account_key(key)?;
         let json = serde_json::to_vec_pretty(&blob)?;
         std::fs::write(&self.path, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 }
